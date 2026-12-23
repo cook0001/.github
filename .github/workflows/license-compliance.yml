@@ -1,0 +1,165 @@
+name: Reusable License & CMI Compliance
+
+on:
+  workflow_call:
+    inputs:
+      mode:
+        description: License compliance mode (cpal-dual, bsd-3, or proprietary)
+        required: false
+        default: cpal-dual
+        type: string
+
+permissions: {}
+
+jobs:
+  license-compliance:
+    name: Verify License, CMI & SPDX Compliance
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run license compliance validator
+        env:
+          COMPLIANCE_MODE: ${{ inputs.mode }}
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY'
+          import os, re, subprocess, sys
+          from pathlib import Path
+
+          mode = os.environ.get("COMPLIANCE_MODE", "cpal-dual").strip()
+          if mode not in ("cpal-dual", "bsd-3", "proprietary"):
+              print(f"::error::Invalid compliance mode: {mode}", file=sys.stderr)
+              sys.exit(2)
+
+          root = Path.cwd().resolve()
+          SOURCE_EXTS = frozenset({
+              ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
+              ".rs", ".swift", ".py", ".sh", ".command",
+              ".c", ".cpp", ".cc", ".h", ".hpp", ".m", ".mm",
+          })
+          EXCLUDED_DIRS = frozenset({
+              ".git", "vendor", "third_party", "node_modules",
+              "dist", "build", "target", "extern", "external",
+              ".venv", "__pycache__", ".staging", "release",
+          })
+          FORBIDDEN_OPT_OUT = "Alternatively, the contents of this file may be used under"
+          EXHIB_B_RE = re.compile(r"Attribution Phrase \(not exceeding 10 words\):\s*(.+)")
+          problems = []
+
+          def has_symlink(rel):
+              cur = root
+              for part in Path(rel).parts:
+                  cur = cur / part
+                  if cur.is_symlink():
+                      return True
+              return False
+
+          def read_utf8(rel):
+              if has_symlink(rel):
+                  return None, "must be a regular file with no symlinks"
+              p = root / rel
+              if not p.is_file():
+                  return None, "file is missing"
+              try:
+                  if not p.resolve().is_relative_to(root):
+                      return None, "resolved path escapes repo root"
+                  txt = p.read_text(encoding="utf-8")
+              except (OSError, UnicodeDecodeError) as exc:
+                  return None, f"unreadable UTF-8 file: {exc}"
+              if not txt.strip():
+                  return None, "file is empty"
+              return txt, None
+
+          def require_file(rel, markers, forbidden=()):
+              txt, err = read_utf8(rel)
+              if err is not None:
+                  problems.append(("file-missing", rel, err))
+                  return None
+              missing = [m for m in markers if m not in txt]
+              if missing:
+                  problems.append(("notice-weakened", rel, "missing: " + ", ".join(missing)))
+              for bad in forbidden:
+                  if bad in txt:
+                      problems.append(("forbidden-clause", rel, f"contains forbidden text: {bad}"))
+              return txt
+
+          def iter_sources():
+              res = subprocess.run(["git", "ls-files"], capture_output=True, text=True, check=False)
+              cands = res.stdout.splitlines() if res.returncode == 0 else []
+              out = []
+              for rel in sorted(cands):
+                  posix = rel.replace("\\", "/")
+                  parts = Path(posix).parts
+                  if any(s in EXCLUDED_DIRS for s in parts):
+                      continue
+                  if posix.startswith(".github/scripts/") or posix.endswith(".min.js") or posix.endswith(".d.ts"):
+                      continue
+                  if Path(posix).suffix.lower() in SOURCE_EXTS and (root / posix).is_file():
+                      out.append(posix)
+              return out
+
+          if mode == "cpal-dual":
+              lic = require_file(
+                  "LICENSE",
+                  (
+                      "Common Public Attribution License Version 1.0 (CPAL)",
+                      "EXHIBIT A.",
+                      "EXHIBIT B.",
+                      "https://opensource.org/license/CPAL-1.0",
+                      "Daniel Cook (cook0001)",
+                      "Display of Attribution Information is required in Larger Works",
+                  ),
+                  forbidden=(FORBIDDEN_OPT_OUT,),
+              )
+              if lic is not None:
+                  m = EXHIB_B_RE.search(lic)
+                  if not m or not (1 <= len(m.group(1).strip().split()) <= 10):
+                      problems.append(("exhibit-b-phrase", "LICENSE", "Exhibit B phrase must be 1-10 words"))
+              require_file("COMMERCIAL-LICENSE.md", ("patchcraft.dev/licensing/", "support@patchcraft.dev", "CPAL-1.0"))
+              require_file("NOTICE", ("17 U.S.C. § 1202", "TRADEMARKS.md", "COMMERCIAL-LICENSE.md"))
+              require_file("TRADEMARKS.md", ("PatchCraft", "LICENSE"))
+              require_file("CONTRIBUTING.md", ("Developer Certificate of Origin", "CPAL-1.0"))
+              if not (root / "DISCLAIMER.md").is_file() and not (root / "docs/DISCLAIMER.md").is_file():
+                  problems.append(("file-missing", "DISCLAIMER.md", "DISCLAIMER.md or docs/DISCLAIMER.md missing"))
+              for rel in iter_sources():
+                  txt, err = read_utf8(rel)
+                  if err or txt is None:
+                      continue
+                  head = "\n".join(txt.splitlines()[:30])
+                  if FORBIDDEN_OPT_OUT in head:
+                      problems.append(("forbidden-clause", rel, "Exhibit A opt-out forbidden"))
+                  if "SPDX-License-Identifier: CPAL-1.0" not in head or "Daniel Cook (cook0001)" not in head:
+                      problems.append(("spdx-header-missing", rel, "missing CPAL-1.0 SPDX/copyright header"))
+          elif mode == "bsd-3":
+              require_file(
+                  "LICENSE",
+                  ("BSD 3-Clause License", "Redistribution and use in source and binary forms", "THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS"),
+                  forbidden=("Third-party notices", "Third-Party Notices"),
+              )
+              require_file("NOTICE", ("17 U.S.C. § 1202", "TRADEMARKS.md"))
+              require_file("TRADEMARKS.md", ("PatchCraft", "BSD 3-Clause"))
+              for rel in iter_sources():
+                  txt, err = read_utf8(rel)
+                  if err or txt is None:
+                      continue
+                  head = "\n".join(txt.splitlines()[:20])
+                  if "SPDX-License-Identifier: BSD-3-Clause" not in head:
+                      problems.append(("spdx-header-missing", rel, "missing BSD-3-Clause SPDX header"))
+          elif mode == "proprietary":
+              require_file("LICENSE", ("17 U.S.C. § 1202", "State of Florida", "Daniel Cook"))
+              if not (root / "THIRD-PARTY-NOTICES.txt").is_file() and not (root / "THIRD_PARTY_LICENSES.txt").is_file():
+                  problems.append(("file-missing", "THIRD-PARTY-NOTICES.txt", "third-party notices file missing"))
+
+          if problems:
+              for rule, p, msg in problems:
+                  print(f"::error file={p}::[{rule}] {msg}")
+              sys.exit(1)
+          print(f"OK - license compliance ({mode}) checks passed")
+          PY
